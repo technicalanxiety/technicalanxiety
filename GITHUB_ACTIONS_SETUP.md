@@ -13,8 +13,9 @@ Two workflows handle publishing and deployment.
 **What it does**:
 1. Checks `src/content/backlog/` for posts ready to publish
 2. Moves posts with dates <= today to `src/content/posts/`
-3. Runs `scripts/update-series-links.js` to turn "What's Next" placeholders into links
-4. Commits and pushes changes (triggers deployment)
+3. Runs `scripts/strip-draft-comments.js` to remove draft notes (HTML comments), keeping series markers and code
+4. Runs `scripts/update-series-links.js` to turn "What's Next" placeholders into links
+5. Commits and pushes changes (triggers deployment)
 
 ### 2. **Azure Static Web Apps CI/CD** (`.github/workflows/azure-static-web-apps-*.yml`)
 **Purpose**: Build and deploy Astro site to Azure
@@ -84,7 +85,8 @@ series_part: 1               # Optional
 graph LR
     A[Backlog Post] -->|Date <= Today| B[GitHub Actions]
     B --> C[Move to Posts]
-    C --> D[Update Series Links]
+    C --> C2[Strip Draft Comments]
+    C2 --> D[Update Series Links]
     D --> E[Commit Changes]
     E --> F[Trigger Deployment]
     F --> G[Build Astro]
