@@ -105,12 +105,12 @@ import BackToTop from '../components/BackToTop.astro';
               <li>Link facts to source episodes</li>
               <li>Resolve supersession with bounded retries on failure</li>
             </ol>
-            <p class="loom-pipeline-note">Embedding inputs are bounded at 16K characters. Extraction output is constrained to a JSON Schema via Ollama's <code>response_format</code> — neither stage can produce routine poison pills. See ADR-011.</p>
+            <p class="loom-pipeline-note">Embedding inputs are capped at 8K characters, which fits nomic-embed-text's 8,192-token window even at one token per character. If Ollama still reports a context-length overflow, the request is retried once at half length. Extraction output is constrained to a JSON Schema via Ollama's <code>response_format</code>. Neither stage can produce routine poison pills. See ADR-011.</p>
           </div>
           <div class="loom-card loom-card--full">
             <h3><span class="loom-dot loom-dot--gold"></span> Consolidation phase</h3>
             <p>Runs nightly per namespace. Two steps in sequence:</p>
-            <p><strong>Consolidation.</strong> Queries entities with &ge;&nbsp;5 stable, non-superseded facts older than 48 hours (capped at 20 entities per run). For each cluster, calls the offline LLM with a schema-constrained prompt to produce a single coherent summary paragraph with a coverage map — every claim must cite a source fact UUID. A hallucination guard cross-checks every cited UUID against the source cluster; any unrecognized UUID causes the summary to be rejected rather than stored. Accepted summaries are written to <code>loom_summaries</code> with full provenance: source fact UUIDs, synthesis model, prompt version, and an <code>invalidated_at</code> timestamp that is stamped when any source fact is superseded.</p>
+            <p><strong>Consolidation.</strong> Queries entities with &ge;&nbsp;5 stable, non-superseded facts older than 48 hours (capped at 20 entities per run). For each cluster, calls the offline LLM with a schema-constrained prompt to produce a single coherent summary paragraph and a coverage map that ties each claim to source fact UUIDs. A citation guard checks the map in both directions: every cited UUID must belong to the cluster, and every fact in the cluster must be cited. A summary that fails either check is rejected rather than stored. The guard checks citations, not the paragraph itself. The same model writes both, so a summary that cites only real facts can still misstate them. Accepted summaries are written to <code>loom_summaries</code> with full provenance: source fact UUIDs, synthesis model, prompt version, and an <code>invalidated_at</code> timestamp that is stamped when any source fact is superseded.</p>
             <p><strong>Pruning.</strong> Soft-deletes stale procedures (default 90-day TTL since last match), auto-resolves resolution conflicts older than 60 days, and removes summaries whose source facts were superseded more than 30 days ago. TTLs are configurable per namespace.</p>
             <p>All consolidation activity is logged to <code>loom_consolidation_log</code>. The Consolidation dashboard page surfaces run history, KPIs, and a manual trigger. See ADR-012.</p>
           </div>
@@ -164,9 +164,11 @@ import BackToTop from '../components/BackToTop.astro';
         <h2 class="section-title">Three types, strict authority</h2>
         <p class="section-body">
           Facts are never more authoritative than their source episodes. Procedures are candidate
-          patterns until promoted. Two tiers: Hot (always injected, configurable budget per
-          namespace) and Warm (retrieved per-query). New facts always start warm. Namespace
-          isolation is absolute.
+          patterns until promoted. Facts live in three tiers: Hot (always injected, configurable
+          budget per namespace), Warm (retrieved per query), and Archived (unused for 90 days;
+          skipped by similarity search but still reachable through graph traversal). New facts
+          always start warm. Salience rises each time a fact is selected into a package and decays
+          daily without use. Namespace isolation is absolute.
         </p>
         <div class="loom-memory-row">
           <div class="loom-mem-card loom-mem--teal">
@@ -183,6 +185,12 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
         </div>
         <p class="loom-authority">Authority: Episodes &gt; Facts &gt; Procedures</p>
+        <p class="section-body">
+          Summaries sit on top of facts and are derived from them, never directly from episodes. When a
+          summary is selected into a package, it replaces the facts it covers to save tokens. Those
+          facts remain in storage and in the audit trail, but the package itself carries only the
+          summary.
+        </p>
       </section>
 
       <!-- Technology Stack -->
@@ -198,7 +206,7 @@ import BackToTop from '../components/BackToTop.astro';
           <div class="loom-stack-item">
             <span class="loom-stack-label">Dashboard</span>
             <strong class="loom-stack-value">React 19 + Vite 8</strong>
-            <p>TypeScript 6. 13 pages. Built into a static volume served by Caddy.</p>
+            <p>TypeScript 6. 11 pages. Built into a static volume served by Caddy.</p>
           </div>
           <div class="loom-stack-item">
             <span class="loom-stack-label">Database</span>
@@ -285,7 +293,7 @@ import BackToTop from '../components/BackToTop.astro';
       <!-- Operational Dashboard -->
       <section class="loom-section">
         <span class="loom-section-label">Operational dashboard</span>
-        <h2 class="section-title">Thirteen pages, one purpose</h2>
+        <h2 class="section-title">Eleven pages, one purpose</h2>
         <p class="section-body">Full inspectability into the memory system. The dashboard is how you trust the compiler.</p>
         <div class="loom-dashboard-grid">
           <div class="loom-dash-item"><strong>Runtime</strong> — SSE-driven live status at 1&nbsp;Hz. Dense btop-inspired layout: host CPU/memory bar gauges with 5-minute sparklines, Ollama model name with GPU/CPU compute badge, per-stage p50 pipeline latency (classify &rarr; retrieve &rarr; rank &rarr; compile) with latency sparkline, ingestion queue counters (active / pending / failed), recent extraction failure tail with episode ID, source, and error. Ring buffers hold 300 data points per metric. Sparkline history resets on engine restart — acceptable for single-operator local infrastructure.</div>
@@ -338,11 +346,19 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-011</strong></span>
-            <span>Bounded inputs + constrained outputs — 16K character embed cap; <code>response_format: json_schema</code> on all extraction calls</span>
+            <span>Bounded inputs + constrained outputs — 8K character embed cap with a half-length retry on context overflow; <code>response_format: json_schema</code> on all extraction calls</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-012</strong></span>
             <span>Memory consolidation + active forgetting — nightly synthesis of stable fact clusters into provenance-traced summaries; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-013</strong></span>
+            <span>Memory lifecycle — salience rises on selection and decays daily; facts unused for 90 days move to an archived tier that similarity search skips but graph traversal reaches; fact recency is the later of <code>valid_from</code> and <code>last_accessed</code></span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-014</strong></span>
+            <span>LLM-first intent classification — the model classifies every query; a word-boundary keyword match is only the fallback</span>
           </div>
         </div>
         <p class="loom-adr-note">The ADR log is where rejected alternatives live. The choices that were not made are as important as the ones that were.</p>
