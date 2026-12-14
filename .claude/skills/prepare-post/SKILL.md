@@ -14,6 +14,12 @@ move without touching the writing itself.
 the attribution line and series wiring only. If something in the text looks
 wrong (a typo, a broken sentence), mention it and let him decide.
 
+**Draft comments** (`<!-- ... -->` working notes) are removed: run
+`node scripts/strip-draft-comments.js src/content/backlog/<slug>.md`. Publishing
+strips them anyway, but read them first and surface anything still open (a
+pending review, a flagged line) before they're gone. Series `NEXT_PART`
+markers and anything inside code are kept.
+
 ## Inputs
 
 Usually given in the request; ask for anything missing before you start:

@@ -74,6 +74,11 @@ jobs:
               print("No posts ready to publish")
           EOF
 
+      # Remove draft working notes (HTML comments) from published posts.
+      # Keeps series NEXT_PART markers and anything inside code.
+      - name: Strip draft comments
+        run: node scripts/strip-draft-comments.js
+
       # Replace "What's Next" placeholders whose target post is now published.
       # Sweeps all posts, so it also catches parts published manually.
       - name: Update series links

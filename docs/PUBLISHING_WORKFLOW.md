@@ -208,6 +208,7 @@ backlog as a queue instead of a filter.
 1. **Daily Check**: GitHub Actions runs daily at 9 AM UTC
 2. **Date Check**: Scans `src/content/backlog/` for posts with dates <= today
 3. **Auto-Publish**: Moves ready posts to `src/content/posts/`
+   and strips draft HTML comments (`scripts/strip-draft-comments.js`)
 4. **Auto-Build**: Rebuilds and deploys the site automatically
 5. **Series Links**: Updates any series navigation links
 
