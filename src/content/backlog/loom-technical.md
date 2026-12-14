@@ -1,0 +1,272 @@
+---
+title: "How Loom Works"
+date: 2026-12-14
+tags: [AI, Architecture, Memory]
+description: "How Loom works under the hood, read from the code: capture, extraction, recall and ranking, and the five ways it forgets. Every claim traces to a file or ADR."
+image: "../../assets/img/loom-technical.jpg"
+---
+
+The whole system in one line: **capture** writes an immutable episode and returns; a background **worker** turns episodes into entities, facts and procedures; **recall** compiles a ranked context package per query; **forgetting** happens through supersession, tiering with salience decay and archival, a nightly consolidation and pruning cycle, and explicit forget requests.
+
+---
+
+## 1. Architecture
+
+> **The short version:** saving a memory is fast because Loom only files the raw record and walks away. A separate worker reads it later and works out what it means. Asking Loom something never waits on that worker.
+
+Five containers (`docker-compose.yml`): `postgres` (pgvector/pg17), `ollama`, `loom-engine`, `loom-dashboard`, `caddy`. The engine holds two separate Postgres connection pools (`db/pool.rs`) so offline work can never starve the serving path.
+
+![Loom architecture. MCP clients, batch writers and the dashboard all reach the engine through a Caddy reverse proxy. Inside the engine, an online pipeline serves loom_learn, loom_think, loom_recall and loom_forget on its own connection pool, and offline workers run extraction and scheduled jobs on another. Both pipelines read and write PostgreSQL with pgvector, the only store, and both call local models in Ollama.](../../assets/img/loom/01-architecture.png)
+
+The extraction and classification models are configuration. ADR-009 gives three extraction tiers by hardware: `gemma4:26b` with a discrete GPU, `qwen2.5:14b` on a shared-memory iGPU or CPU, and `gemma4:e4b` when memory is very tight (the `.env.example` default). Classification uses the small model on every query (ADR-014). Consolidation is the exception: `worker/consolidator.rs` picks `qwen2.5:14b`, or `qwen2.5:32b` when a namespace's hot-tier budget is over 1000 tokens.
+
+---
+
+## 2. The data model
+
+> **The short version:** the episode is the receipt. Facts are what was read off the receipt, and the same fact read off five receipts is one fact with five receipts behind it. Summaries are notes about the facts. You can always walk back from a note to the receipt.
+
+Four memory types live in their own tables, each split into **canonical** columns (truth, never recomputed) and **derived serving state** in a companion `*_state` table (embedding, tier, salience, access counts) that can be rebuilt. Rows are soft-deleted with `deleted_at`; nothing is ever removed from the database.
+
+![Loom data model. Episodes, the receipt, sit at the top; facts, entities and procedures each point back to the episodes they came from. Entities are the subject or object of facts, the predicate registry decides which facts can supersede others, and summaries point back to the facts they were written from. Authority runs from episodes, to facts, to summaries, to procedures.](../../assets/img/loom/02-data-model.png)
+
+Authority runs **Episodes > Facts > Summaries > Procedures**, enforced by structure: facts carry `source_episodes UUID[] NOT NULL`, summaries carry `source_facts UUID[] NOT NULL`, so every derived claim points back to what produced it. Episodes are immutable with one exception: `loom_forget` keeps the row as a tombstone and blanks every column that held the original words (section 8.5).
+
+The hierarchy governs storage and audit: nothing derived can exist without what it came from, and any claim can be walked back to its episode. It does not govern what a model receives. At recall time an admitted summary stands in for its source facts (section 6), so the package carries the derived layer without the evidence beneath it.
+
+**Identity rules** (migration 022, `db/facts.rs`):
+
+- There is exactly one *current* row per `(namespace, subject, predicate, object)`, enforced by the partial unique index `idx_facts_current_triple`. When a later episode restates a current fact, its episode is appended to that fact's `source_episodes` (and evidence upgrades to `explicit` if the new statement is explicit). Restating a fact is corroboration: it raises the fact's provenance score and refreshes it (section 8.2).
+- Entity types are pinned by CHECK constraint to ten values: person, organization, project, service, technology, pattern, environment, document, metric, decision.
+
+Fact `evidence_status` and the authority score ranking assigns it (`rank.rs`):
+
+| evidence_status | authority |
+|---|---|
+| user_asserted | 1.0 |
+| observed | 0.8 |
+| promoted | 0.7 |
+| extracted | 0.6 |
+| inferred | 0.4 |
+| deprecated | 0.2 |
+| superseded | 0.1 |
+
+---
+
+## 3. Capture: how a memory gets in
+
+> **The short version:** every memory comes in through a labeled door, and the label decides how much Loom trusts it later. Loom sets the label itself, so a client cannot claim more trust than it earned, and no door accepts a model's retelling of what was said.
+
+There are exactly three doors (ADR-004, `015_ingestion_mode.sql`). There is no door for LLM-reconstructed content: the CHECK constraint has no value for it.
+
+| Mode | Writer | Provenance coefficient at ranking |
+|---|---|---|
+| `live_mcp_capture` | MCP clients, PostSession hook, GitHub webhook | 1.0 |
+| `user_authored_seed` | `cli/loom-seed.py` on your markdown | 0.8 |
+| `vendor_import` | `bootstrap/*_parser.py` on vendor exports | 0.6 |
+
+The MCP handler **overwrites** whatever mode a client claims with `live_mcp_capture` and strips parser metadata (`api/mcp.rs`). A client cannot launder content into a higher-trust mode. The REST `/api/learn` path requires the mode explicitly. Vendor imports must carry `parser_version` and `parser_source_schema`; other modes must not (CHECK constraint).
+
+![Capture sequence. The client sends content, source, namespace and an optional timestamp to the loom_learn handler. The handler forces the mode to live capture, drops parser fields, rejects empty input and hashes the content, then looks the hash up in PostgreSQL. If the same words are already stored it returns the existing episode as a duplicate; otherwise it inserts the episode and returns it as queued. The episode worker claims pending episodes later, polling every five seconds.](../../assets/img/loom/03-capture.png)
+
+**The verbatim invariant (ADR-005).** `content` must be something actually said or written: a transcript, an export excerpt, or prose you authored for seeding. The ADR is explicit that this is **trust-based and not enforceable at runtime**, because LLM-generated text is not reliably detectable. Enforcement lives in the shipped client templates (`templates/`) and in the PostSession hook, which reads raw JSONL from disk with no model in the loop.
+
+---
+
+## 4. What is in a capture
+
+> **The short version:** a capture is the exact words, a fingerprint, a timestamp, where it came from, and which door it came through. Nothing interpretive is stored at capture time.
+
+One row in `loom_episodes`:
+
+| Group | Column | What it holds |
+|---|---|---|
+| Canonical | `content` | Raw verbatim text |
+| | `content_hash` | SHA-256, dedup key within a namespace |
+| | `source`, `source_id`, `source_event_id` | Which system, and its own event id (idempotency key) |
+| | `occurred_at` / `ingested_at` | When it happened vs when Loom got it |
+| | `namespace` | Isolation boundary |
+| | `participants`, `metadata` | Who was involved; free-form source detail |
+| Provenance | `ingestion_mode` | One of the three doors |
+| | `parser_version`, `parser_source_schema` | Vendor imports only |
+| Lineage | `extraction_model`, `classification_model`, `extraction_metrics` | Which models processed it, and how it went |
+| Derived | `embedding` (768-dim), `tags` | Recomputable |
+| Lifecycle | `processing_status`, `processing_attempts`, `processing_last_attempt`, `processing_last_error` | Worker state machine |
+| Deletion | `deleted_at`, `deletion_reason` | Tombstone after a forget request (section 8.5) |
+
+---
+
+## 5. Inside Loom: the offline side
+
+> **The short version:** the worker reads each new receipt, decides who and what it mentions, matches those to things it already knows (refusing to guess when unsure), and writes down the relationships the text supports. If it reads the same relationship again, it adds a receipt instead of writing a second copy, and the fact counts as freshly used.
+
+### 5a. Episode worker and retry state machine
+
+The worker (`worker/processor.rs`) polls every 5 seconds, takes up to 10 eligible episodes, and processes 4 at a time behind a semaphore. Each episode is claimed atomically (`pending → processing`) so two workers never process the same row. Failures back off exponentially so a deterministically bad episode stops consuming LLM time (ADR-007).
+
+![Episode processing states. A new episode starts pending. The worker claims it into processing, adding one attempt. Success moves it to completed. A failure sends it back to pending after a wait of thirty seconds times two to the number of attempts. The fifth failure moves it to failed with no more retries, and an operator can requeue a failed episode from the dashboard.](../../assets/img/loom/04-episode-states.png)
+
+### 5b. Extraction
+
+![Extraction steps for one episode. The worker embeds the episode, embeds any entities still missing a vector, and extracts entities with a model. Each entity is resolved against what is already known: a match by exact name, alias or close embedding links the episode to it, and no safe match creates a new entity, logging a conflict when the top two candidates are too close to call. The worker then extracts facts, validates them, inserts or corroborates them, supersedes only for single-valued predicates, flags procedure candidates, sets serving state and embeddings, and marks the episode completed.](../../assets/img/loom/05-extraction.png)
+
+Key behaviors:
+
+- **Fragmentation over collision** (`resolve.rs`). The 0.92 threshold is deliberately high, ambiguous matches go to a review queue instead of picking a winner, and two names emitted by the same episode are never merged, because the extractor names each entity of an episode once. Two nodes for one thing can be merged later; two things merged into one corrupt every fact on both sides.
+- **The conflict queue merges for real** (`db/entity_merge.rs`). Choosing Merge on the dashboard folds the duplicate into the target in one transaction: current facts are repointed or folded into an identical target fact, would-be self-loops are deleted, historical facts move too, the target inherits source episodes and the merged names as aliases, citing summaries are invalidated, and the duplicate is soft-deleted with `merged_into` recorded. Skip leaves the conflict open. Unreviewed conflicts auto-resolve as separate entities after 60 days.
+- **Procedures earn promotion** (`procedures.rs`). Start at confidence 0.3, +0.15 per new observation (`last_observed` updated each time). Promoted at confidence ≥ 0.8 with ≥ 3 observations. Hot-tier eligible only with ≥ 3 distinct source episodes and ≥ 7 days since first seen.
+- **Predicate registry.** 25 core predicates (`012_seed_core_predicates.sql`) plus packs such as GRC (`013_seed_grc_pack.sql`). Custom predicates the LLM invents are tracked as candidates and surface for review after 5 uses.
+- **Embedding failures never fail an episode.** If an embed call fails, the rest are left for the backfill job.
+
+### 5c. Scheduler
+
+Five jobs in `worker/scheduler.rs`, all cancellable:
+
+| Job | Interval | What it does |
+|---|---|---|
+| Hot-tier snapshot | 24 h | Writes hot entities, facts and procedures per namespace to `loom_snapshots` |
+| Tier management | 24 h | Salience decay, promotion, demotion, archival (section 8.2) |
+| Entity health check | 7 days | Logs likely duplicate entity pairs by embedding similarity for review |
+| Consolidation cycle | 24 h, per-namespace schedule | Synthesis, then pruning (sections 8.3 and 8.4) |
+| Embedding backfill | At startup, then every 15 min | Embeds every live entity and fact missing an embedding, in every namespace |
+
+---
+
+## 6. Recall: what happens on `loom_think`
+
+> **The short version:** `loom_think` asks a small model "what kind of question is this?", pulls from the stores that kind of question needs, scores everything the same way, and packs the best of it into a fixed-size bundle in the format the asking tool reads best. If a note covers several facts, the note goes in and the facts step aside, but only if the note actually fits. Whatever gets used counts as used: it scores fresher next time and resists being archived. Every decision is logged.
+
+Nine stages in `handle_loom_think` (`api/mcp.rs`), all on the online pool.
+
+![Recall pipeline for loom_think. A small local model classifies the query's intent on every call, with a keyword fallback when the model call fails. The task class picks up to three retrieval profiles, and summary and procedure lookups run for every class; FactLookup, EpisodeRecall, GraphNeighborhood, summary lookup and procedure lookup run in parallel. Results are weighted by memory type for the task class, ranked on relevance, recency, stability and provenance, and compiled within a token budget where an admitted summary replaces the facts it covers. The package is formatted for the target model, and the call is recorded in the audit trace while selected items are reinforced.](../../assets/img/loom/06-recall.png)
+
+**Classification** (`llm/classification.rs`, ADR-014). Every query goes to `CLASSIFICATION_MODEL` through a JSON Schema whose class field is an enum of the five task classes. The prompt asks the model to judge intent rather than vocabulary. Entries are sorted by confidence; the runner-up becomes a secondary class when the gap is under 0.3; a primary confidence under 0.1 yields chat at 0.0. If the model call fails or its output cannot be parsed, a keyword fallback runs: whole-word and phrase matching with strong (1.0) and weak (0.5) signals, a chat prior of 0.25, and the same gap rule. The audit log records the model as `keyword_fallback` when that path ran. Classification can no longer fail a `loom_think` call.
+
+Class to profile mapping (`retrieve.rs`, `profiles_for_class`). Summary and procedure lookups run for every class in addition to these and do not take a profile slot.
+
+| Task class | Profiles |
+|---|---|
+| debug | GraphNeighborhood, EpisodeRecall |
+| architecture | FactLookup, GraphNeighborhood |
+| compliance | EpisodeRecall, FactLookup |
+| writing | FactLookup |
+| chat | FactLookup |
+
+Procedure lookup returns only promoted procedures (`evidence_status = 'promoted'`, confidence ≥ 0.8, ≥ 3 observations), ordered by similarity to the query. Compliance gives procedures a weight of 0.0, so they are excluded there by the weight matrix. Archived facts are skipped by FactLookup but still reachable through GraphNeighborhood when the query names one of their entities.
+
+**How summaries and facts share the budget** (`compile.rs`, `select_within_budget`). Candidates are admitted greedily in score order. When a summary is admitted, any already-admitted facts it cites are evicted with reason `covered_by_summary` and their tokens go back to the budget; later facts it cites are skipped. Candidates that did not fit get another pass at the freed space. A summary that does not fit takes nothing with it, so its facts compete on their own.
+
+A structured package (`compile.rs`). Summaries render inside `<knowledge>` as a fact whose predicate is `summary` and whose object is the summary text, with no list of the facts it replaced; procedures render in `<patterns>`:
+
+```xml
+<loom model="..." tokens="..." namespace="..." task="architecture">
+  <identity>...</identity>
+  <project>...</project>
+  <knowledge>
+    <fact subject="Loom" predicate="uses" object="PostgreSQL" evidence="extracted"
+          observed="..." source="..." sole_source="true"/>
+    <fact subject="Loom" predicate="summary" object="summary text..." evidence="extracted" .../>
+  </knowledge>
+  <episodes>
+    <episode date="2026-11-03" source="claude-desktop" id="..." mode="live_mcp_capture">verbatim text</episode>
+  </episodes>
+  <patterns>...</patterns>
+</loom>
+```
+
+`sole_source="true"` marks a fact whose only backing is seed content: your written claim, not yet corroborated by a live capture.
+
+### `loom_recall` is different
+
+No classification, no ranking, no compilation. It resolves entity names case-insensitively within the namespace and returns their current facts (`valid_until IS NULL`), or the full history including superseded facts with `include_historical: true`. Each fact comes back with its id and `source_episodes`, which is how a client finds what to pass to `loom_forget`. Forgotten facts never come back through either mode.
+
+---
+
+## 7. The ranking math
+
+> **The short version:** every candidate gets one score. Closeness to the question counts most; freshness, stability and how well the item is backed up make up the rest. The kind of question decides which stores matter: a debugging question leans on what happened, an architecture question on what is known.
+
+Memory-type weights by task class (`weight.rs`). These multiply the raw similarity before ranking.
+
+| Class | Episodic | Semantic / graph | Procedural | Summary |
+|---|---|---|---|---|
+| debug | 1.0 | 0.7 | 0.8 | 0.5 |
+| architecture | 0.5 | 1.0 | 0.3 | 0.8 |
+| compliance | 1.0 | 0.8 | **0.0 (excluded)** | 0.3 |
+| writing | 0.3 | 1.0 | 0.6 | 0.9 |
+| chat | 0.4 | 1.0 | 0.3 | 0.7 |
+
+Four-dimension score (`rank.rs`):
+
+`final = relevance × 0.40 + recency × 0.25 + stability × 0.20 + provenance × 0.15`
+
+| Dimension | How it is computed |
+|---|---|
+| Relevance | Weighted similarity, clamped to 0..1. Summaries add a compression bonus that grows with the number of facts covered |
+| Recency | 30-day half-life exponential decay. Episodes decay from `occurred_at`; facts from the later of `valid_from` and `last_accessed` (last selection or restatement). Summaries: constant 0.6. Graph: 0.8 / 0.6 / 0.4 by hop |
+| Stability | Facts: 0.5 if current (0.1 if not) + authority × 0.3 + salience × 0.2. Summaries: authority × 0.6 + min(facts / 10, 1) × 0.4. Episodes: 0.8 |
+| Provenance | Facts: min(source episodes / 5, 1) × 0.5 + authority × 0.5, then × the best ingestion-mode coefficient among its sources. Summaries: min(facts / 10, 1) × 0.6 + authority × 0.4, no mode coefficient. Episodes: 0.8 × mode coefficient |
+
+Hot-tier tokens are subtracted from the warm budget before selection. Anything that does not fit is logged as `token_budget_exceeded`.
+
+---
+
+## 8. Forgetting
+
+> **The short version:** Loom never throws away what happened unless you tell it to. It retires facts that have truly been replaced, lets things it stops using fade and then shelve themselves, compresses well-known topics into notes, and clears out guesses that never got confirmed. When you do tell it to forget something, it removes the words, everything that was known only because of them, and the traces they left in history, and puts back whatever the forgotten thing had replaced.
+
+Loom has five mechanisms. Only an explicit forget request removes original words; the other four retire, demote, archive or compress derived knowledge. No mechanism removes a row from the database.
+
+![Five forgetting mechanisms in four lanes. On each new fact, the worker retires an older fact only when the predicate is single-valued, and invalidates summaries that cite it. Daily tier management decays salience, promotes, demotes and archives. Nightly, consolidation picks clusters, writes a summary with a coverage map, checks that every citation is in the cluster and no fact is left out, then pruning clears weak procedures, stale conflicts and long-invalidated summaries. On request, a forget call removes the words and cascades.](../../assets/img/loom/07-forgetting.png)
+
+### 8.1 Supersession is an update, not a deletion
+
+Only predicates flagged `single_valued` in `loom_predicates` supersede (migration 021): `owned_by`, `replaced_by`, and in the GRC pack `scoped_as` and `superseded_in_context_by`. Everything else, including any custom predicate, is many-valued: "Loom uses PostgreSQL" and "Loom uses Rust" are both current. Facts from the same extraction never supersede each other. A superseded fact keeps its valid-time window and a pointer to its replacement; `loom_recall` with `include_historical` shows the chain.
+
+### 8.2 Tiering: salience, promotion, demotion, archival
+
+Hot items are always injected; warm items compete per query; archived facts are left out of similarity search but kept, and the graph still reaches them (ADR-013, migration 024).
+
+- **Salience moves.** Selection into a package sets salience to `salience × 0.9 + 0.1`. The daily job decays it by `salience_daily_decay` (default 0.95, per namespace) raised to the days elapsed since `salience_decayed_at`, so a missed or repeated run neither skips nor doubles a day. Pinned items do not decay. Ranking's stability dimension reads the real value, and hot-budget demotion uses it to choose what leaves first.
+- **Archival archives.** A warm, current, unpinned fact not selected or restated for `archival_ttl_days` (default 90, per namespace) moves to tier `archived`. Being selected through the graph, or restated by a new episode, moves it back to warm.
+- **Pinning** (dashboard) exempts an item from automatic demotion, decay and archival.
+
+### 8.3 Consolidation compresses
+
+The source facts stay, and a summary is added above them with a coverage map that ties each claim to fact IDs. The summary stores the whole cluster as its `source_facts`. The guard (`validate_coverage` in `worker/consolidator.rs`) rejects a summary whose map cites any fact outside the cluster (`HallucinatedFactReference`) or leaves any cluster fact uncited (`UncitedClusterFacts`), so no fact can disappear behind a summary that says nothing about it. The guard checks citations, not the paragraph: the model writes both the summary and its map, so a summary that cites only real facts can still misstate them (ADR-012). A rejected cluster gets no summary and its facts compete on their own. The synthesis model is `qwen2.5:32b` for namespaces with `hot_tier_budget > 1000`, else `qwen2.5:14b`.
+
+### 8.4 Pruning clears derived artifacts that never earned their place
+
+Three independent steps (`worker/consolidator.rs::run_pruning_phase`): a failure in one is logged and the others still run. Every run writes a `loom_consolidation_log` row with counts and a `completed` or `failed` status, visible on the dashboard. Pruning never touches episodes or current facts.
+
+### 8.5 Forget on request
+
+Entry points: the MCP tool `loom_forget` (JSON-RPC and `POST /mcp/loom_forget`; marked `destructiveHint: true` so clients can require confirmation), and `DELETE /dashboard/api/episodes/{id}` and `DELETE /dashboard/api/facts/{id}` behind Forget buttons on Entity Detail. A request names a namespace, exactly one of `episode_id` or `fact_id`, and an optional reason.
+
+![Forget on request, step by step, in one transaction. A request to forget an episode is refused if the worker is processing it. Otherwise the episode becomes a tombstone with its words cleared. Facts and procedures sourced only from it are deleted and others are detached, replaced values become current again, citing summaries are invalidated, orphaned entities are deleted, snapshot history is scrubbed, and audit query text is cleared where a package carried a forgotten item. Forgetting a single fact joins the same path at the step that restores replaced values.](../../assets/img/loom/08-forget-cascade.png)
+
+Forgetting a single fact runs the fact branch only: delete, hand its slot back, invalidate citing summaries, scrub snapshots, clear audit queries. The source episode stays, so the same fact can be learned again from a new statement.
+
+`ForgetReport` returns: `episodes_purged`, `facts_deleted`, `facts_detached`, `facts_restored`, `summaries_invalidated`, `procedures_deleted`, `entities_deleted`, `snapshots_scrubbed`, `audit_queries_cleared`.
+
+---
+
+## 9. Operational notes
+
+How the system behaves at the edges today.
+
+| Area | Behavior | Where |
+|---|---|---|
+| Summaries in the package | An admitted summary replaces its source facts and carries no list of them, so the receiving model cannot check the summary against the evidence. The facts and episodes stay in storage and remain reachable through `loom_recall` and the audit trace. | `compile.rs` |
+| Summary faithfulness | The guard verifies citations, not the paragraph. A summary that cites every cluster fact can still combine or misstate them. | `worker/consolidator.rs`, ADR-012 |
+| Large clusters | Every cluster fact must be cited, so rejection grows more likely as clusters grow. A rejected cluster is eligible again on the next run; repeated failures show in `loom_consolidation_log`. | `worker/consolidator.rs` |
+| Classification latency | Every `loom_think` pays one round trip to the classification model: usually well under a second warm, several seconds on a cold load. A refused Ollama connection falls back to keywords in about 1.5 s. A *hung* Ollama is bounded only by the fixed 300 s request timeout and three retries before the fallback runs. Accepted in ADR-014. | `llm/classification.rs`, ADR-011, ADR-014 |
+| Audit and forgetting | Forget clears `query_text` on any audit entry whose package carried a forgotten item, warm or hot. A query that mentioned the forgotten words but retrieved nothing linked to them cannot be found this way. | `db/forget.rs` |
+| Archived facts | Out of similarity search, still reachable by naming an entity (graph). | `retrieve.rs` |
+| Summary recency | Summaries score a constant 0.6 on recency; facts and episodes decay with age. | `rank.rs` |
+
+**Retrieval is similarity first, compilation second.** FactLookup, EpisodeRecall, summary lookup and procedure lookup are pgvector cosine searches. What separates Loom from RAG is everything after the search: typed stores, the authority hierarchy, corroboration counted as provenance, ingestion-mode coefficients, per-task weighting, a fixed budget where summaries displace their own facts, use that feeds back into salience and recency, and an audit trail of what lost and why.
+
+---
+
+**Photo by [Steve A Johnson](https://unsplash.com/@steve_j) on [Unsplash](https://unsplash.com/photos/a-computer-chip-is-shown-in-front-of-a-black-background-ZuqPSk-Ec-A)**
