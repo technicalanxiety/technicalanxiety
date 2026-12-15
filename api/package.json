@@ -2,7 +2,6 @@
   "name": "api",
   "version": "1.0.0",
   "description": "Azure Functions API for Technical Anxiety",
-  "main": "index.js",
   "engines": {
     "node": ">=18"
   },
