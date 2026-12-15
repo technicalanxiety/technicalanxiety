@@ -86,6 +86,6 @@
     "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' https://giscus.app https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://giscus.app; frame-src https://giscus.app https://open.spotify.com; connect-src 'self' https://api.groq.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; img-src 'self' data: https://*.google-analytics.com https://*.googletagmanager.com; font-src 'self'"
   },
   "platform": {
-    "apiRuntime": "node:22"
+    "apiRuntime": "node:18"
   }
 }
