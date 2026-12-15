@@ -7,10 +7,13 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
     # PRs to any branch trigger preview deployments
+  # Lets publish-scheduled-posts.yml start a deploy after it pushes. Pushes
+  # made with GITHUB_TOKEN don't trigger other workflows, but dispatches do.
+  workflow_dispatch:
 
 jobs:
   build_and_deploy_job:
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'closed')
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'closed')
     runs-on: ubuntu-latest
     name: Build and Deploy Job
     steps:

@@ -1,17 +1,33 @@
 name: Publish Scheduled Posts (Astro)
 
-# Runs daily at 9 AM UTC (adjust timezone as needed)
-# Also allows manual triggering from Actions tab
+# Publishes backlog posts whose date is today or earlier, in PUBLISH_TZ.
+#
+# GitHub starts scheduled runs late under load (11-17 hours late by
+# Dec 2026), and sometimes skips them. Running every 3 hours means a late or
+# dropped run doesn't matter; runs with nothing to publish exit in seconds.
+# Minute 17 avoids the top-of-hour rush that makes delays worse.
 on:
   schedule:
-    - cron: '0 9 * * *'  # Daily at 9 AM UTC
+    - cron: '17 */3 * * *'
   workflow_dispatch:  # Allows manual trigger
+
+# Never let two runs move posts or push at the same time.
+concurrency:
+  group: publish-scheduled-posts
+  cancel-in-progress: false
+
+env:
+  # A post's front matter date is the publish date in this time zone, so a
+  # run at 00:17 UTC doesn't publish tomorrow's post the evening before.
+  PUBLISH_TZ: America/Chicago
+  DEPLOY_WORKFLOW: azure-static-web-apps-ambitious-wave-0d77c1c10.yml
 
 jobs:
   publish-posts:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write  # to dispatch the deploy workflow after pushing
 
     steps:
       # Checkout the repository
@@ -39,12 +55,14 @@ jobs:
           python3 << 'EOF'
           import os
           import re
-          from datetime import datetime, timezone
+          from datetime import datetime
           from pathlib import Path
-          
+          from zoneinfo import ZoneInfo
+
           backlog_dir = Path('src/content/backlog')
           posts_dir = Path('src/content/posts')
-          today = datetime.now(timezone.utc).date()
+          today = datetime.now(ZoneInfo(os.environ['PUBLISH_TZ'])).date()
+          print(f"Today in {os.environ['PUBLISH_TZ']}: {today}")
           published_posts = []
 
           if not backlog_dir.exists():
@@ -98,12 +116,24 @@ jobs:
           
       # Commit and push if there are changes
       - name: Commit and push changes
+        id: push
         run: |
           if [[ -n $(git status --porcelain) ]]; then
             git add src/content/posts/ src/content/backlog/
             git commit -m "Auto-publish scheduled posts"
             git push
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
             echo "✓ Changes committed and pushed"
           else
             echo "No changes to commit"
           fi
+
+      # A push made with GITHUB_TOKEN doesn't trigger other workflows, so the
+      # site would never redeploy. Dispatched runs are exempt from that rule.
+      - name: Trigger site deploy
+        if: steps.push.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run "$DEPLOY_WORKFLOW" --ref "$GITHUB_REF_NAME"
+          echo "✓ Dispatched $DEPLOY_WORKFLOW on $GITHUB_REF_NAME"
