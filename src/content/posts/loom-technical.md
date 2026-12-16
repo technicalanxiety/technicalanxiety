@@ -14,11 +14,11 @@ The whole system in one line: **capture** writes an immutable episode and return
 
 > **The short version:** saving a memory is fast because Loom only files the raw record and walks away. A separate worker reads it later and works out what it means. Asking Loom something never waits on that worker.
 
-Five containers (`docker-compose.yml`): `postgres` (pgvector/pg17), `ollama`, `loom-engine`, `loom-dashboard`, `caddy`. The engine holds two separate Postgres connection pools (`db/pool.rs`) so offline work can never starve the serving path.
+Four containers (`docker-compose.yml`): `postgres` (pgvector/pg17), `loom-engine`, `loom-dashboard`, `caddy`. Ollama runs natively on the host by default, because Docker on macOS cannot reach Metal (ADR-002 amendment); a containerized `ollama` service is opt-in through the `with-docker-ollama` profile for Linux/CUDA hosts. The engine holds two separate Postgres connection pools (`db/pool.rs`) so offline work can never starve the serving path.
 
-![Loom architecture. MCP clients, batch writers and the dashboard all reach the engine through a Caddy reverse proxy. Inside the engine, an online pipeline serves loom_learn, loom_think, loom_recall and loom_forget on its own connection pool, and offline workers run extraction and scheduled jobs on another. Both pipelines read and write PostgreSQL with pgvector, the only store, and both call local models in Ollama.](../../assets/img/loom/01-architecture.png)
+![Loom architecture. Live capture (MCP clients, the Claude Code SessionEnd hook and the GitHub webhook), batch writers (the seed CLI and vendor export parsers) and the dashboard all reach the engine through a Caddy reverse proxy. Inside the engine, an online pipeline serves loom_learn, loom_think, loom_recall and loom_forget on its own connection pool, and offline workers run extraction and scheduled jobs on another. Both pipelines read and write PostgreSQL with pgvector, the only store, and both call local models in Ollama, which runs natively on the host.](../../assets/img/loom/01-architecture.png)
 
-The extraction and classification models are configuration. ADR-009 gives three extraction tiers by hardware: `gemma4:26b` with a discrete GPU, `qwen2.5:14b` on a shared-memory iGPU or CPU, and `gemma4:e4b` when memory is very tight (the `.env.example` default). Classification uses the small model on every query (ADR-014). Consolidation is the exception: `worker/consolidator.rs` picks `qwen2.5:14b`, or `qwen2.5:32b` when a namespace's hot-tier budget is over 1000 tokens.
+The models are configuration, chosen by measurement rather than reputation (ADR-009, 2026-12 amendment). A bake-off on eight real episodes picked `gemma4:26b` for extraction: it passed all eight at about 8 s per extraction stage, where `qwen2.5:14b` passed three. Classification uses the quantization-aware `gemma4:e4b-it-qat` on every query (ADR-014), and embeddings use `nomic-embed-text`. Context sizes are set so all three stay loaded at once on the reference machine, an Apple M6 Mac mini with 32 GB of unified memory (`ollama/`). Consolidation synthesizes with the same extraction model.
 
 ---
 
@@ -61,7 +61,7 @@ There are exactly three doors (ADR-004, `015_ingestion_mode.sql`). There is no d
 
 | Mode | Writer | Provenance coefficient at ranking |
 |---|---|---|
-| `live_mcp_capture` | MCP clients, PostSession hook, GitHub webhook | 1.0 |
+| `live_mcp_capture` | MCP clients, Claude Code SessionEnd hook, GitHub webhook | 1.0 |
 | `user_authored_seed` | `cli/loom-seed.py` on your markdown | 0.8 |
 | `vendor_import` | `bootstrap/*_parser.py` on vendor exports | 0.6 |
 
@@ -69,7 +69,7 @@ The MCP handler **overwrites** whatever mode a client claims with `live_mcp_capt
 
 ![Capture sequence. The client sends content, source, namespace and an optional timestamp to the loom_learn handler. The handler forces the mode to live capture, drops parser fields, rejects empty input and hashes the content, then looks the hash up in PostgreSQL. If the same words are already stored it returns the existing episode as a duplicate; otherwise it inserts the episode and returns it as queued. The episode worker claims pending episodes later, polling every five seconds.](../../assets/img/loom/03-capture.png)
 
-**The verbatim invariant (ADR-005).** `content` must be something actually said or written: a transcript, an export excerpt, or prose you authored for seeding. The ADR is explicit that this is **trust-based and not enforceable at runtime**, because LLM-generated text is not reliably detectable. Enforcement lives in the shipped client templates (`templates/`) and in the PostSession hook, which reads raw JSONL from disk with no model in the loop.
+**The verbatim invariant (ADR-005).** `content` must be something actually said or written: a transcript, an export excerpt, or prose you authored for seeding. The ADR is explicit that this is **trust-based and not enforceable at runtime**, because LLM-generated text is not reliably detectable. Enforcement lives in the shipped client templates (`templates/`) and in the Claude Code SessionEnd hook, which reads raw JSONL from disk with no model in the loop.
 
 ---
 
@@ -104,7 +104,9 @@ One row in `loom_episodes`:
 
 The worker (`worker/processor.rs`) polls every 5 seconds, takes up to 10 eligible episodes, and processes 4 at a time behind a semaphore. Each episode is claimed atomically (`pending → processing`) so two workers never process the same row. Failures back off exponentially so a deterministically bad episode stops consuming LLM time (ADR-007).
 
-![Episode processing states. A new episode starts pending. The worker claims it into processing, adding one attempt. Success moves it to completed. A failure sends it back to pending after a wait of thirty seconds times two to the number of attempts. The fifth failure moves it to failed with no more retries, and an operator can requeue a failed episode from the dashboard.](../../assets/img/loom/04-episode-states.png)
+A claimed run is capped at 45 minutes (`CLAIM_DEADLINE`), and once a minute the worker releases any `processing` row whose claim is older than 60 minutes through the same retry rule, so a crash or restart mid-flight cannot strand an episode. Each model call is bounded too: a 300 s timeout that fails the attempt rather than retrying the call, and a 4,096-token output cap that fails a runaway generation by name (`OutputTruncated`) instead of waiting it out (ADR-011).
+
+![Episode processing states. A new episode starts pending. The worker claims it into processing, adding one attempt. Success moves it to completed. A failure sends it back to pending after a wait of thirty seconds times two to the number of attempts. The fifth failure moves it to failed with no more retries, and an operator can requeue a failed episode from the dashboard. A claim abandoned by a crash or restart is released after sixty minutes by the same rule.](../../assets/img/loom/04-episode-states.png)
 
 ### 5b. Extraction
 
@@ -116,18 +118,19 @@ Key behaviors:
 - **The conflict queue merges for real** (`db/entity_merge.rs`). Choosing Merge on the dashboard folds the duplicate into the target in one transaction: current facts are repointed or folded into an identical target fact, would-be self-loops are deleted, historical facts move too, the target inherits source episodes and the merged names as aliases, citing summaries are invalidated, and the duplicate is soft-deleted with `merged_into` recorded. Skip leaves the conflict open. Unreviewed conflicts auto-resolve as separate entities after 60 days.
 - **Procedures earn promotion** (`procedures.rs`). Start at confidence 0.3, +0.15 per new observation (`last_observed` updated each time). Promoted at confidence ≥ 0.8 with ≥ 3 observations. Hot-tier eligible only with ≥ 3 distinct source episodes and ≥ 7 days since first seen.
 - **Predicate registry.** 25 core predicates (`012_seed_core_predicates.sql`) plus packs such as GRC (`013_seed_grc_pack.sql`). Custom predicates the LLM invents are tracked as candidates and surface for review after 5 uses.
+- **The schema is the grammar.** Extraction output is constrained by a JSON Schema derived from the Rust types (`response_format: json_schema`, ADR-011). The grammar forbids any key the schema omits, so the schema must cover every key the prompt's example shows. One missing key made models repeat aliases until they ran out of tokens. Ollama requests also send `reasoning_effort: "none"`; without it, a thinking model spends its whole output budget reasoning and returns no JSON.
 - **Embedding failures never fail an episode.** If an embed call fails, the rest are left for the backfill job.
 
 ### 5c. Scheduler
 
-Five jobs in `worker/scheduler.rs`, all cancellable:
+Five jobs in `worker/scheduler.rs`, all cancellable. The daily and weekly jobs run at clock times in the engine's timezone (`TZ`). Every five minutes each one checks whether its latest scheduled time is newer than its last start in `loom_scheduler_runs`, so a restart neither delays a job by a day nor runs it twice, and downtime that spans a scheduled time is caught up once.
 
-| Job | Interval | What it does |
+| Job | When | What it does |
 |---|---|---|
-| Hot-tier snapshot | 24 h | Writes hot entities, facts and procedures per namespace to `loom_snapshots` |
-| Tier management | 24 h | Salience decay, promotion, demotion, archival (section 8.2) |
-| Entity health check | 7 days | Logs likely duplicate entity pairs by embedding similarity for review |
-| Consolidation cycle | 24 h, per-namespace schedule | Synthesis, then pruning (sections 8.3 and 8.4) |
+| Hot-tier snapshot | Daily, 01:30 | Writes hot entities, facts and procedures per namespace to `loom_snapshots` |
+| Consolidation cycle | Daily, per namespace at `consolidation_schedule` (default 02:00) | Synthesis, then pruning (sections 8.3 and 8.4) |
+| Tier management | Daily, 03:00 | Salience decay, promotion, demotion, archival (section 8.2) |
+| Entity health check | Weekly, Sunday 04:00 | Logs likely duplicate entity pairs by embedding similarity for review |
 | Embedding backfill | At startup, then every 15 min | Embeds every live entity and fact missing an embedding, in every namespace |
 
 ---
@@ -233,7 +236,7 @@ Hot items are always injected; warm items compete per query; archived facts are 
 
 ### 8.3 Consolidation compresses
 
-The source facts stay, and a summary is added above them with a coverage map that ties each claim to fact IDs. The summary stores the whole cluster as its `source_facts`. The guard (`validate_coverage` in `worker/consolidator.rs`) rejects a summary whose map cites any fact outside the cluster (`HallucinatedFactReference`) or leaves any cluster fact uncited (`UncitedClusterFacts`), so no fact can disappear behind a summary that says nothing about it. The guard checks citations, not the paragraph: the model writes both the summary and its map, so a summary that cites only real facts can still misstate them (ADR-012). A rejected cluster gets no summary and its facts compete on their own. The synthesis model is `qwen2.5:32b` for namespaces with `hot_tier_budget > 1000`, else `qwen2.5:14b`.
+The source facts stay, and a summary is added above them with a coverage map that ties each claim to fact IDs. The summary stores the whole cluster as its `source_facts`. The guard (`validate_coverage` in `worker/consolidator.rs`) rejects a summary whose map cites any fact outside the cluster (`HallucinatedFactReference`) or leaves any cluster fact uncited (`UncitedClusterFacts`), so no fact can disappear behind a summary that says nothing about it. The guard checks citations, not the paragraph: the model writes both the summary and its map, so a summary that cites only real facts can still misstate them (ADR-012). A rejected cluster gets no summary and its facts compete on their own. Synthesis uses the configured extraction model (`EXTRACTION_MODEL`), the same one that extracted the facts.
 
 ### 8.4 Pruning clears derived artifacts that never earned their place
 
@@ -260,12 +263,14 @@ How the system behaves at the edges today.
 | Summaries in the package | An admitted summary replaces its source facts and carries no list of them, so the receiving model cannot check the summary against the evidence. The facts and episodes stay in storage and remain reachable through `loom_recall` and the audit trace. | `compile.rs` |
 | Summary faithfulness | The guard verifies citations, not the paragraph. A summary that cites every cluster fact can still combine or misstate them. | `worker/consolidator.rs`, ADR-012 |
 | Large clusters | Every cluster fact must be cited, so rejection grows more likely as clusters grow. A rejected cluster is eligible again on the next run; repeated failures show in `loom_consolidation_log`. | `worker/consolidator.rs` |
-| Classification latency | Every `loom_think` pays one round trip to the classification model: usually well under a second warm, several seconds on a cold load. A refused Ollama connection falls back to keywords in about 1.5 s. A *hung* Ollama is bounded only by the fixed 300 s request timeout and three retries before the fallback runs. Accepted in ADR-014. | `llm/classification.rs`, ADR-011, ADR-014 |
+| Classification latency | Every `loom_think` pays one round trip to the classification model: about 2 s with the QAT build on the reference Mac mini, longer on a cold load. A refused Ollama connection falls back to keywords in about 1.5 s. A *hung* Ollama costs one 300 s request timeout before the fallback runs; timeouts are not retried. Accepted in ADR-014. | `llm/classification.rs`, ADR-011, ADR-014 |
 | Audit and forgetting | Forget clears `query_text` on any audit entry whose package carried a forgotten item, warm or hot. A query that mentioned the forgotten words but retrieved nothing linked to them cannot be found this way. | `db/forget.rs` |
 | Archived facts | Out of similarity search, still reachable by naming an entity (graph). | `retrieve.rs` |
 | Summary recency | Summaries score a constant 0.6 on recency; facts and episodes decay with age. | `rank.rs` |
 
 **Retrieval is similarity first, compilation second.** FactLookup, EpisodeRecall, summary lookup and procedure lookup are pgvector cosine searches. What separates Loom from RAG is everything after the search: typed stores, the authority hierarchy, corroboration counted as provenance, ingestion-mode coefficients, per-task weighting, a fixed budget where summaries displace their own facts, use that feeds back into salience and recency, and an audit trail of what lost and why.
+
+*Updated December 2026 to match Loom at `65bc62b`: models chosen by bake-off, a clock-time scheduler, bounded model calls with stale-claim recovery, and the capture hook's correct name.*
 
 ---
 
