@@ -62,14 +62,16 @@ There are exactly three doors (ADR-004, `015_ingestion_mode.sql`). There is no d
 | Mode | Writer | Provenance coefficient at ranking |
 |---|---|---|
 | `live_mcp_capture` | MCP clients, Claude Code SessionEnd hook, GitHub webhook | 1.0 |
-| `user_authored_seed` | `cli/loom-seed.py` on your markdown | 0.8 |
+| `user_authored_seed` | `cli/loom-seed.py` on your markdown, dated from its frontmatter `date:` | 0.8 |
 | `vendor_import` | `bootstrap/*_parser.py` on vendor exports | 0.6 |
 
 The MCP handler **overwrites** whatever mode a client claims with `live_mcp_capture` and strips parser metadata (`api/mcp.rs`). A client cannot launder content into a higher-trust mode. The REST `/api/learn` path requires the mode explicitly. Vendor imports must carry `parser_version` and `parser_source_schema`; other modes must not (CHECK constraint).
 
 ![Capture sequence. The client sends content, source, namespace and an optional timestamp to the loom_learn handler. The handler forces the mode to live capture, drops parser fields, rejects empty input and hashes the content, then looks the hash up in PostgreSQL. If the same words are already stored it returns the existing episode as a duplicate; otherwise it inserts the episode and returns it as queued. The episode worker claims pending episodes later, polling every five seconds.](../../assets/img/loom/03-capture.png)
 
-**The verbatim invariant (ADR-005).** `content` must be something actually said or written: a transcript, an export excerpt, or prose you authored for seeding. The ADR is explicit that this is **trust-based and not enforceable at runtime**, because LLM-generated text is not reliably detectable. Enforcement lives in the shipped client templates (`templates/`) and in the Claude Code SessionEnd hook, which reads raw JSONL from disk with no model in the loop.
+**The verbatim invariant (ADR-005).** `content` must be something actually said or written: a transcript, an export excerpt, or prose you authored for seeding. The ADR is explicit that this is **trust-based and not enforceable at runtime**, because LLM-generated text is not reliably detectable. Enforcement lives in the shipped client templates (`templates/`) and in the Claude Code SessionEnd hook (`templates/loom-capture.py`), which reads raw JSONL from disk with no model in the loop. It keeps your prompts and Claude's reply text word for word and drops tool traffic, thinking, injected system text and Claude Code's own compaction summaries, which are model reconstructions. What remains is cut at message boundaries into episodes of at most 7,500 characters, so a long session fits the embedding and extraction windows instead of failing as one oversized episode. A per-session state file means a resumed session posts only what is new.
+
+**Seeded documents keep their own dates.** `loom-seed.py` sends a frontmatter `date:` as `occurred_at`, so recency ranking treats years-old writing as old. A document without frontmatter is dated at ingest; an unparseable date stops the run and names the file. `--dry-run` lists what would be sent.
 
 ---
 
@@ -181,7 +183,7 @@ A structured package (`compile.rs`). Summaries render inside `<knowledge>` as a 
 
 ### `loom_recall` is different
 
-No classification, no ranking, no compilation. It resolves entity names case-insensitively within the namespace and returns their current facts (`valid_until IS NULL`), or the full history including superseded facts with `include_historical: true`. Each fact comes back with its id and `source_episodes`, which is how a client finds what to pass to `loom_forget`. Forgotten facts never come back through either mode.
+No classification, no ranking, no compilation. It resolves entity names case-insensitively within the namespace and returns their current facts (`valid_until IS NULL`), or the full history including superseded facts with `include_historical: true`. Each fact comes back with its id, `subject` and `object` entity names (resolved in one query, including soft-deleted entities so history stays readable), and `source_episodes`, which is how a client finds what to pass to `loom_forget`. Forgotten facts never come back through either mode.
 
 ---
 
@@ -232,7 +234,7 @@ Hot items are always injected; warm items compete per query; archived facts are 
 
 - **Salience moves.** Selection into a package sets salience to `salience × 0.9 + 0.1`. The daily job decays it by `salience_daily_decay` (default 0.95, per namespace) raised to the days elapsed since `salience_decayed_at`, so a missed or repeated run neither skips nor doubles a day. Pinned items do not decay. Ranking's stability dimension reads the real value, and hot-budget demotion uses it to choose what leaves first.
 - **Archival archives.** A warm, current, unpinned fact not selected or restated for `archival_ttl_days` (default 90, per namespace) moves to tier `archived`. Being selected through the graph, or restated by a new episode, moves it back to warm.
-- **Pinning** (dashboard) exempts an item from automatic demotion, decay and archival.
+- **Pinning** (the `pinned` column on entities and facts) exempts an item from automatic demotion, decay and archival. There is no dashboard or API control for it yet; it is set in the database.
 
 ### 8.3 Consolidation compresses
 
@@ -270,7 +272,7 @@ How the system behaves at the edges today.
 
 **Retrieval is similarity first, compilation second.** FactLookup, EpisodeRecall, summary lookup and procedure lookup are pgvector cosine searches. What separates Loom from RAG is everything after the search: typed stores, the authority hierarchy, corroboration counted as provenance, ingestion-mode coefficients, per-task weighting, a fixed budget where summaries displace their own facts, use that feeds back into salience and recency, and an audit trail of what lost and why.
 
-*Updated December 2026 to match Loom at `65bc62b`: models chosen by bake-off, a clock-time scheduler, bounded model calls with stale-claim recovery, and the capture hook's correct name.*
+*Updated December 2026 to match Loom at `ca6c27a`: models chosen by bake-off, a clock-time scheduler, bounded model calls with stale-claim recovery, a messages-only capture hook that chunks sessions, seed documents dated from frontmatter, and entity names in `loom_recall` results.*
 
 ---
 
