@@ -167,7 +167,7 @@ import BackToTop from '../components/BackToTop.astro';
       <!-- Memory Model -->
       <section class="loom-section">
         <span class="loom-section-label">Memory model</span>
-        <h2 class="section-title">Three types, strict authority</h2>
+        <h2 class="section-title">Three types, four layers of authority</h2>
         <p class="section-body">
           Facts are never more authoritative than their source episodes. Procedures are candidate
           patterns until promoted. Facts live in three tiers: Hot (always injected, token budget
@@ -312,7 +312,7 @@ import BackToTop from '../components/BackToTop.astro';
         <h2 class="section-title">Eleven pages, one purpose</h2>
         <p class="section-body">Full inspectability into the memory system. The dashboard is how you trust the compiler.</p>
         <div class="loom-dashboard-grid">
-          <div class="loom-dash-item"><strong>Runtime</strong> — SSE-driven live status at 1&nbsp;Hz. Dense btop-inspired layout: host CPU/memory bar gauges with 5-minute sparklines, Ollama model name with GPU/CPU compute badge, per-stage p50 pipeline latency (classify &rarr; retrieve &rarr; rank &rarr; compile) with latency sparkline, ingestion queue counters (active / pending / failed), recent extraction failure tail with episode ID, source, and error. Sparkline history resets on engine restart — acceptable for single-operator local infrastructure.</div>
+          <div class="loom-dash-item"><strong>Runtime</strong> — SSE-driven live status: host gauges refresh every second, sparklines every 5 seconds. Dense btop-inspired layout: host CPU/memory bar gauges with 5-minute sparklines, Ollama model name with GPU/CPU compute badge, per-stage p50 pipeline latency (classify &rarr; retrieve &rarr; rank &rarr; compile) with latency sparkline, ingestion queue counters (active / pending / failed), recent extraction failure tail with episode ID, source, and error. Sparkline history resets on engine restart — acceptable for single-operator local infrastructure.</div>
           <div class="loom-dash-item"><strong>Pipeline Health</strong> — Episode counts by source and namespace, entity counts by type, pending queue depth, failed-episode count, model config.</div>
           <div class="loom-dash-item"><strong>Compilations</strong> — Paginated loom_think history with drill-down to per-candidate score breakdowns.</div>
           <div class="loom-dash-item"><strong>Entities</strong> — Search and detail view with 1–2 hop neighborhood graph, tier pills, salience bars, and Forget buttons for an episode or a single fact.</div>
@@ -322,7 +322,7 @@ import BackToTop from '../components/BackToTop.astro';
           <div class="loom-dash-item"><strong>Benchmarks</strong> — A/B/C condition runs, per-task precision and latency, winner card.</div>
           <div class="loom-dash-item"><strong>Parser Health</strong> — Per-bootstrap-parser episode counts, parser versions, freshness pills.</div>
           <div class="loom-dash-item"><strong>Ingestion Mode Distribution</strong> — Per-namespace Mode 1/2/3 breakdown with seed-only warning list.</div>
-          <div class="loom-dash-item"><strong>Consolidation</strong> — Active and invalidated summary counts, nightly run history (type, status, duration, per-phase counters), and a "Run now" button that triggers an immediate consolidation + pruning cycle for the selected namespace.</div>
+          <div class="loom-dash-item"><strong>Consolidation</strong> — Active and invalidated summary counts, daily run history (type, status, duration, per-phase counters), and a "Run now" button that triggers an immediate consolidation + pruning cycle for the selected namespace.</div>
         </div>
       </section>
 
@@ -382,7 +382,7 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-012</strong></span>
-            <span>Memory consolidation + active forgetting — nightly synthesis of stable fact clusters into provenance-traced summaries that must cite every cluster fact and nothing outside it; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
+            <span>Memory consolidation + active forgetting — daily synthesis of stable fact clusters into provenance-traced summaries that must cite every cluster fact and nothing outside it; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-013</strong></span>
@@ -894,13 +894,6 @@ import BackToTop from '../components/BackToTop.astro';
     margin-top: 0.5rem;
     line-height: 1.55;
     margin-bottom: 0;
-  }
-
-  .loom-mcp-note {
-    margin-top: 1.25rem;
-    font-size: 0.875rem;
-    color: var(--text-secondary);
-    opacity: 0.7;
   }
 
   /* ---- Quality gate cards ---- */
