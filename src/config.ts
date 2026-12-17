@@ -5,7 +5,6 @@ export const siteConfig = {
   author: {
     name: 'Jason Rinehart',
     bio: 'Cloud architect and technical leader sharing experiences with Azure, leadership, and mental health in tech.',
-    twitter: 'anxiouslytech',
     linkedin: 'rinehart76',
   },
   giscus: {
