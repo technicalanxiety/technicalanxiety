@@ -104,18 +104,18 @@ import BackToTop from '../components/BackToTop.astro';
               <li>Worker claims it atomically (pending &rarr; processing)</li>
               <li>Embed (768d via nomic-embed-text)</li>
               <li>Extract entities (schema-constrained output via Ollama response_format)</li>
-              <li>Three-pass entity resolution: exact, alias, semantic (0.92); ambiguous matches go to a review queue</li>
+              <li>Three-pass entity resolution: exact, alias, semantic (0.92). An entity is its name within a namespace, whatever type extraction gives it; only the semantic pass stays within one type, and its ambiguous matches go to a review queue</li>
               <li>Extract facts against the pack-aware predicate registry; a restated fact gains a source episode instead of a duplicate row</li>
               <li>Supersede only for single-valued predicates</li>
             </ol>
-            <p class="loom-pipeline-note">Embedding inputs are capped at 8K characters, which fits nomic-embed-text's 8,192-token window even at one token per character. If Ollama still reports a context-length overflow, the request is retried once at half length. Extraction output is constrained to a JSON Schema via Ollama's <code>response_format</code>, and the schema must cover every key the prompt's example shows. Model calls are bounded: a 300&nbsp;s timeout and a 4,096-token output cap, both failing the attempt by name rather than waiting it out. Failed episodes back off exponentially and stop after five attempts; a claim abandoned by a crash or restart is released after 60 minutes. See ADR-007 and ADR-011.</p>
+            <p class="loom-pipeline-note">Embedding inputs are capped at 8K characters, which fits nomic-embed-text's 8,192-token window even at one token per character. If Ollama still reports a context-length overflow, the request is retried once at half length. Extraction, classification, and consolidation output is constrained to a JSON Schema via Ollama's <code>response_format</code>, and each schema must cover every key its prompt's example shows. Model calls are bounded: a 300&nbsp;s timeout and a 4,096-token output cap, both failing the attempt by name rather than waiting it out. Failed episodes back off exponentially and stop after five attempts; a claim abandoned by a crash or restart is released after 60 minutes. See ADR-007 and ADR-011.</p>
           </div>
           <div class="loom-card loom-card--full">
             <h3><span class="loom-dot loom-dot--gold"></span> Consolidation phase</h3>
             <p>Runs daily per namespace at its configured time (default 02:00 in the engine's timezone). Two steps in sequence:</p>
-            <p><strong>Consolidation.</strong> Queries entities with &ge;&nbsp;5 current, non-superseded facts older than 48 hours (cluster size configurable per namespace, capped at 20 entities per run). For each cluster, calls the offline LLM with a schema-constrained prompt to produce a single coherent summary paragraph and a coverage map that ties each claim to source fact UUIDs. A citation guard checks the map in both directions: every cited UUID must belong to the cluster, and every fact in the cluster must be cited. A summary that fails either check is rejected rather than stored. The guard checks citations, not the paragraph itself. The same model writes both, so a summary that cites only real facts can still misstate them. Accepted summaries are written to <code>loom_summaries</code> with full provenance: source fact UUIDs, synthesis model, prompt version, and an <code>invalidated_at</code> timestamp that is stamped when any source fact is superseded.</p>
+            <p><strong>Consolidation.</strong> Queries entities with &ge;&nbsp;5 current, non-superseded facts older than 48 hours (cluster size configurable per namespace, capped at 20 entities per run). An entity whose facts are all covered by its current summary is skipped until it gains a fact or that summary is invalidated, and entities never attempted go first, then the least recently attempted, so the cap rotates through the backlog and a cluster that keeps failing goes to the back of the queue. For each cluster, calls the extraction model with a schema-constrained prompt to produce a single coherent summary paragraph and a coverage map that ties each claim to its source facts. Facts are labelled F1&hellip;Fn in the prompt and mapped back to UUIDs in code, because one mistyped character in a copied UUID failed the guard. A citation guard checks the map in both directions: every cited label must belong to the cluster, and every fact in the cluster must be cited. A summary that fails either check is rejected rather than stored. The guard checks citations, not the paragraph itself. The same model writes both, so a summary that cites only real facts can still misstate them. Accepted summaries replace the entity's previous summary, so an entity has at most one active summary, and are embedded with nomic-embed-text before anything is written. They are stored in <code>loom_summaries</code> with full provenance: source fact UUIDs, synthesis model, prompt version, and an <code>invalidated_at</code> timestamp that is stamped when any source fact is superseded.</p>
             <p><strong>Pruning.</strong> Three independent steps: soft-deletes unpromoted procedures not observed for 90 days, auto-resolves unreviewed entity conflicts older than 60 days as separate entities, and removes summaries that have been invalidated for more than 30 days. TTLs are configurable per namespace. Pruning never touches episodes or current facts.</p>
-            <p>All consolidation activity is logged to <code>loom_consolidation_log</code>. The Consolidation dashboard page surfaces run history, KPIs, and a manual trigger. See ADR-012.</p>
+            <p>All consolidation activity is logged to <code>loom_consolidation_log</code>. A run with failed clusters is marked <code>failed</code> with the failure count and first reason, rather than logging as clean. The Consolidation dashboard page surfaces run history, failures, KPIs, and a manual trigger. See ADR-012.</p>
           </div>
           <div class="loom-card loom-card--full">
             <h3><span class="loom-dot loom-dot--purple"></span> Telemetry sampler</h3>
@@ -317,12 +317,12 @@ import BackToTop from '../components/BackToTop.astro';
           <div class="loom-dash-item"><strong>Compilations</strong> — Paginated loom_think history with drill-down to per-candidate score breakdowns.</div>
           <div class="loom-dash-item"><strong>Entities</strong> — Search and detail view with 1–2 hop neighborhood graph, tier pills, salience bars, and Forget buttons for an episode or a single fact.</div>
           <div class="loom-dash-item"><strong>Predicates</strong> — Custom predicate candidate queue with map-to-canonical and promote-to-pack actions. Pack browser with usage heatmap.</div>
-          <div class="loom-dash-item"><strong>Conflicts</strong> — Entity resolution conflict queue: merge, keep separate, split, or skip. Merge folds the duplicate into the target in one transaction; unreviewed conflicts resolve as separate entities after 60 days.</div>
+          <div class="loom-dash-item"><strong>Conflicts</strong> — Entity resolution conflict queue: merge, keep separate, split, or skip. Merge folds the duplicate into the target in one transaction through the same <code>loom_merge_entities</code> function the identity migration used; unreviewed conflicts resolve as separate entities after 60 days.</div>
           <div class="loom-dash-item"><strong>Metrics</strong> — Retrieval precision over time, latency percentiles, classification confidence, extraction quality, hot-tier utilization.</div>
           <div class="loom-dash-item"><strong>Benchmarks</strong> — A/B/C condition runs, per-task precision and latency, winner card.</div>
           <div class="loom-dash-item"><strong>Parser Health</strong> — Per-bootstrap-parser episode counts, parser versions, freshness pills.</div>
           <div class="loom-dash-item"><strong>Ingestion Mode Distribution</strong> — Per-namespace Mode 1/2/3 breakdown with seed-only warning list.</div>
-          <div class="loom-dash-item"><strong>Consolidation</strong> — Active and invalidated summary counts, daily run history (type, status, duration, per-phase counters), and a "Run now" button that triggers an immediate consolidation + pruning cycle for the selected namespace.</div>
+          <div class="loom-dash-item"><strong>Consolidation</strong> — Active and invalidated summary counts, daily run history (type, status, duration, per-phase counters, and the reason for any failed clusters), and a "Run now" button that triggers an immediate consolidation + pruning cycle for the selected namespace.</div>
         </div>
       </section>
 
@@ -378,11 +378,11 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-011</strong></span>
-            <span>Bounded inputs + constrained outputs — 8K character embed cap with a half-length retry on context overflow; <code>response_format: json_schema</code> on all extraction calls, with a schema that covers every key the prompt shows; thinking off; 300&nbsp;s timeout and 4,096-token output cap as named failures</span>
+            <span>Bounded inputs + constrained outputs — 8K character embed cap with a half-length retry on context overflow; <code>response_format: json_schema</code> on extraction, classification, and consolidation synthesis, with a schema that covers every key the prompt shows; thinking off; 300&nbsp;s timeout and 4,096-token output cap as named failures</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-012</strong></span>
-            <span>Memory consolidation + active forgetting — daily synthesis of stable fact clusters into provenance-traced summaries that must cite every cluster fact and nothing outside it; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
+            <span>Memory consolidation + active forgetting — daily synthesis of stable fact clusters into provenance-traced summaries that must cite every cluster fact and nothing outside it, one active summary per entity, with selection rotating through the backlog; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-013</strong></span>
@@ -391,6 +391,10 @@ import BackToTop from '../components/BackToTop.astro';
           <div class="loom-adr-row">
             <span><strong>ADR-014</strong></span>
             <span>LLM-first intent classification — the model classifies every query; a word-boundary keyword match is only the fallback</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-015</strong></span>
+            <span>Entity identity is the name within a namespace — type is an attribute, so the same thing typed differently is one entity, not several; only fuzzy semantic matching stays within a type; one SQL merge function used by the migration and the dashboard</span>
           </div>
         </div>
         <p class="loom-adr-note">The ADR log is where rejected alternatives live. The choices that were not made are as important as the ones that were.</p>
