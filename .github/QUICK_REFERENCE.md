@@ -282,7 +282,7 @@ Most used, in order:
 
 ## Useful Links
 
-- **Live Site**: <https://technicalanxiety.com>
+- **Live Site**: <https://www.technicalanxiety.com>
 - **GitHub Repo**: <https://github.com/technicalanxiety/technicalanxiety>
 - **Unsplash**: <https://unsplash.com>
 - **TinyPNG**: <https://tinypng.com>

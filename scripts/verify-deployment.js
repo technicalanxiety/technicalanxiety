@@ -9,7 +9,7 @@ import { execSync } from 'child_process';
 import https from 'https';
 import { URL } from 'url';
 
-const SITE_URL = 'https://technicalanxiety.com';
+const SITE_URL = 'https://www.technicalanxiety.com';
 const STAGING_URL = 'https://ambitious-wave-0d77c1c10-staging.azurestaticapps.net';
 
 // Critical paths to verify
@@ -17,9 +17,9 @@ const CRITICAL_PATHS = [
   '/',                                    // Homepage
   '/setting-up-kiro-ai-assistant/',      // Recent blog post
   '/rss.xml',                            // RSS feed
-  '/sitemap.xml',                        // Sitemap
+  '/sitemap-index.xml',                  // Sitemap
   '/search/',                            // Search page
-  '/tags/azure/',                        // Tag page
+  '/tags/Azure/',                        // Tag page
   '/about/',                             // About page
   '/nonexistent-page-404-test/',         // 404 test
 ];
@@ -29,9 +29,9 @@ const EXPECTED_STATUS = {
   '/': 200,
   '/setting-up-kiro-ai-assistant/': 200,
   '/rss.xml': 200,
-  '/sitemap.xml': 200,
+  '/sitemap-index.xml': 200,
   '/search/': 200,
-  '/tags/azure/': 200,
+  '/tags/Azure/': 200,
   '/about/': 200,
   '/nonexistent-page-404-test/': 404,
 };
@@ -133,7 +133,7 @@ async function checkMetaTags(baseUrl) {
       { name: 'description', pattern: /<meta name="description"/ },
       { name: 'og:title', pattern: /<meta property="og:title"/ },
       { name: 'og:description', pattern: /<meta property="og:description"/ },
-      { name: 'twitter:card', pattern: /<meta name="twitter:card"/ },
+      { name: 'twitter:card', pattern: /<meta (name|property)="twitter:card"/ },
       { name: 'canonical', pattern: /<link rel="canonical"/ },
     ];
 

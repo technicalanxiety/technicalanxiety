@@ -4,7 +4,7 @@ When you see Facebook's message about images being "processed asynchronously", h
 
 ## 🔄 Facebook Debugger
 1. Visit: https://developers.facebook.com/tools/debug/
-2. Enter your blog post URL (e.g., `https://technicalanxiety.com/your-post/`)
+2. Enter your blog post URL (e.g., `https://www.technicalanxiety.com/your-post/`)
 3. Click "Debug"
 4. Click "Scrape Again" to force Facebook to re-fetch the page
 5. Verify the image appears correctly

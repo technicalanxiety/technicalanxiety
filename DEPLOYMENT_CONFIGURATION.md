@@ -7,7 +7,7 @@ How technicalanxiety.com is built, deployed and verified.
 ## Hosting: Azure Static Web Apps
 
 - **Resource Name**: ambitious-wave-0d77c1c10
-- **Production URL**: https://technicalanxiety.com
+- **Production URL**: https://www.technicalanxiety.com
 - **Workflow**: `.github/workflows/azure-static-web-apps-ambitious-wave-0d77c1c10.yml`
 
 The workflow:
@@ -20,11 +20,11 @@ commits to `master` when posts go live, which triggers a production deploy.
 
 ### Custom Domain
 
-- Domain: `technicalanxiety.com`, CNAME to the Static Web Apps endpoint
+- Domain: `www.technicalanxiety.com`, CNAME to the Static Web Apps endpoint
 - SSL: managed by Azure
 
 ```bash
-dig technicalanxiety.com
+dig www.technicalanxiety.com
 ```
 
 ## Deployment Verification
@@ -34,25 +34,25 @@ After a deploy, verify these endpoints:
 ### Critical Paths
 ```bash
 # Homepage
-curl -I https://technicalanxiety.com/
+curl -I https://www.technicalanxiety.com/
 
 # Recent blog post
-curl -I https://technicalanxiety.com/setting-up-kiro-ai-assistant/
+curl -I https://www.technicalanxiety.com/setting-up-kiro-ai-assistant/
 
 # RSS Feed
-curl -I https://technicalanxiety.com/rss.xml
+curl -I https://www.technicalanxiety.com/rss.xml
 
 # Sitemap
-curl -I https://technicalanxiety.com/sitemap.xml
+curl -I https://www.technicalanxiety.com/sitemap-index.xml
 
 # Search functionality
-curl -I https://technicalanxiety.com/search/
+curl -I https://www.technicalanxiety.com/search/
 
 # Tag pages
-curl -I https://technicalanxiety.com/tags/azure/
+curl -I https://www.technicalanxiety.com/tags/Azure/
 
 # 404 page
-curl -I https://technicalanxiety.com/nonexistent-page/
+curl -I https://www.technicalanxiety.com/nonexistent-page/
 ```
 
 ### Performance Verification
@@ -72,7 +72,7 @@ npm run lighthouse-audit
 // astro.config.mjs
 export default defineConfig({
   output: 'static',
-  site: 'https://technicalanxiety.com',
+  site: 'https://www.technicalanxiety.com',
   trailingSlash: 'always',
   integrations: [sitemap()],
 });
