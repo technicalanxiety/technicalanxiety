@@ -181,8 +181,8 @@ describe('Table of Contents Property Tests', () => {
             // Slug should not start or end with hyphens
             expect(heading.slug).not.toMatch(/^-|-$/);
             
-            // Slug should only contain valid URL characters
-            expect(heading.slug).toMatch(/^[a-z0-9-]+$/);
+            // Slug should only contain valid URL characters (Astro keeps underscores, e.g. loom_think)
+            expect(heading.slug).toMatch(/^[a-z0-9_-]+$/);
             
             // Slug should not be empty for non-empty text
             if (heading.text.trim().length > 0) {
