@@ -133,7 +133,7 @@ npm run dev
 
 ### Production
 - **Branch**: `master`
-- **URL**: https://technicalanxiety.com
+- **URL**: https://www.technicalanxiety.com
 - **Trigger**: Push to `master` or scheduled post publish
 
 ### Pull Request Previews

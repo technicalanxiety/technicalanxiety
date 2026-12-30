@@ -500,7 +500,7 @@ npm run preview                   # Preview production build locally
 - **Workflows**: `.github/workflows/`
 
 ### Important URLs
-- **Production**: https://technicalanxiety.com
+- **Production**: https://www.technicalanxiety.com
 - **Staging**: Azure Static Web Apps staging slot
 - **Local Dev**: http://localhost:4321/
 - **GitHub Actions**: Repository → Actions tab
