@@ -89,10 +89,10 @@ import BackToTop from '../components/BackToTop.astro';
             <ol>
               <li>LLM intent classification (primary + secondary class), keyword fallback if the model call fails</li>
               <li>Namespace resolution</li>
-              <li>Parallel retrieval: up to three profiles per task class, plus summary and procedure lookups</li>
+              <li>Parallel retrieval: verbatim passages, facts, summaries, and procedures on every query; debug and architecture also walk the graph</li>
               <li>Memory weight modifiers per task class</li>
               <li>Rank on 4 dimensions: relevance, recency, stability, provenance</li>
-              <li>Compile within a token budget; an admitted summary replaces the facts it covers</li>
+              <li>Compile within a token budget: the six best passages are offered space first, and an admitted summary replaces the facts it cites</li>
               <li>Format: XML for Claude targets, compact JSON for others</li>
               <li>Audit trace, and salience reinforcement for every selected item</li>
             </ol>
@@ -101,25 +101,27 @@ import BackToTop from '../components/BackToTop.astro';
             <h3><span class="loom-dot loom-dot--accent"></span> Offline pipeline</h3>
             <ol>
               <li>Ingest episode + SHA-256 dedup; return immediately</li>
-              <li>Worker claims it atomically (pending &rarr; processing)</li>
+              <li>Within a minute, a separate job cuts it into verbatim passages, so its words are searchable before extraction finishes</li>
+              <li>Worker claims it atomically (pending &rarr; processing), oldest event first</li>
               <li>Embed (768d via nomic-embed-text)</li>
-              <li>Extract entities (schema-constrained output via Ollama response_format)</li>
+              <li>Extract entities (schema-constrained output via Ollama response_format). The model reasons first, and is told who &ldquo;I&rdquo; is when the namespace names its owner</li>
               <li>Three-pass entity resolution: exact, alias, semantic (0.92). An entity is its name within a namespace, whatever type extraction gives it; only the semantic pass stays within one type, and its ambiguous matches go to a review queue</li>
-              <li>Extract facts against the pack-aware predicate registry; a restated fact gains a source episode instead of a duplicate row</li>
-              <li>Supersede only for single-valued predicates</li>
+              <li>Extract facts, each with a predicate as specific as the text; there is no fixed vocabulary</li>
+              <li>Check every fact against the episode; a fact the text does not support is never stored. A restated fact gains a source episode instead of a duplicate row</li>
+              <li>A model judges which older facts the new ones make untrue; you can overrule it on the dashboard</li>
             </ol>
-            <p class="loom-pipeline-note">Embedding inputs are capped at 8K characters, which fits nomic-embed-text's 8,192-token window even at one token per character. If Ollama still reports a context-length overflow, the request is retried once at half length. Extraction, classification, and consolidation output is constrained to a JSON Schema via Ollama's <code>response_format</code>, and each schema must cover every key its prompt's example shows. Model calls are bounded: a 300&nbsp;s timeout and a 4,096-token output cap, both failing the attempt by name rather than waiting it out. Failed episodes back off exponentially and stop after five attempts; a claim abandoned by a crash or restart is released after 60 minutes. See ADR-007 and ADR-011.</p>
+            <p class="loom-pipeline-note">Embedding inputs are capped at 8K characters, which fits nomic-embed-text's 8,192-token window even at one token per character. If Ollama still reports a context-length overflow, the request is retried once at half length. Extraction, classification, and consolidation output is constrained to a JSON Schema via Ollama's <code>response_format</code>, and each schema must cover every key its prompt's example shows. Model calls are bounded by a 300&nbsp;s timeout (configurable for extraction) and an output cap: 20,480 tokens for extraction, whose reasoning counts toward it, and 4,096 for everything else. Both fail the attempt by name rather than waiting it out. Failed episodes back off exponentially and stop after five attempts; a claim abandoned by a crash or restart is released after 60 minutes. See ADR-007, ADR-009, and ADR-011.</p>
           </div>
           <div class="loom-card loom-card--full">
             <h3><span class="loom-dot loom-dot--gold"></span> Consolidation phase</h3>
             <p>Runs daily per namespace at its configured time (default 02:00 in the engine's timezone). Two steps in sequence:</p>
-            <p><strong>Consolidation.</strong> Queries entities with &ge;&nbsp;5 current, non-superseded facts older than 48 hours (cluster size configurable per namespace, capped at 20 entities per run). An entity whose facts are all covered by its current summary is skipped until it gains a fact or that summary is invalidated, and entities never attempted go first, then the least recently attempted, so the cap rotates through the backlog and a cluster that keeps failing goes to the back of the queue. For each cluster, calls the extraction model with a schema-constrained prompt to produce a single coherent summary paragraph and a coverage map that ties each claim to its source facts. Facts are labelled F1&hellip;Fn in the prompt and mapped back to UUIDs in code, because one mistyped character in a copied UUID failed the guard. A citation guard checks the map in both directions: every cited label must belong to the cluster, and every fact in the cluster must be cited. A summary that fails either check is rejected rather than stored. The guard checks citations, not the paragraph itself. The same model writes both, so a summary that cites only real facts can still misstate them. Accepted summaries replace the entity's previous summary, so an entity has at most one active summary, and are embedded with nomic-embed-text before anything is written. They are stored in <code>loom_summaries</code> with full provenance: source fact UUIDs, synthesis model, prompt version, and an <code>invalidated_at</code> timestamp that is stamped when any source fact is superseded.</p>
+            <p><strong>Consolidation.</strong> Queries entities with &ge;&nbsp;5 current, non-superseded facts older than 48 hours (cluster size configurable per namespace, capped at 20 entities per run). An entity whose facts were all in its current summary's cluster is skipped until it gains a fact or that summary is invalidated, and entities never attempted go first, then the least recently attempted, so the cap rotates through the backlog and a cluster that keeps failing goes to the back of the queue. For each cluster, calls the extraction model with a schema-constrained prompt to produce a single coherent summary paragraph and a coverage map that ties each claim to its source facts. Facts are labelled F1&hellip;Fn in the prompt and mapped back to UUIDs in code, because one mistyped character in a copied UUID failed the guard. A citation guard rejects a summary that cites anything outside the cluster, or cites nothing. A fact the summary leaves out does not sink it: only cited facts become its sources, and an uncited fact stays visible on its own. The guard checks citations, not the paragraph itself. The same model writes both, so a summary that cites only real facts can still misstate them. Accepted summaries replace the entity's previous summary, so an entity has at most one active summary, and are embedded with nomic-embed-text before anything is written. They are stored in <code>loom_summaries</code> with full provenance: the UUIDs of the facts it cites, synthesis model, prompt version, and an <code>invalidated_at</code> timestamp that is stamped when any source fact is superseded.</p>
             <p><strong>Pruning.</strong> Three independent steps: soft-deletes unpromoted procedures not observed for 90 days, auto-resolves unreviewed entity conflicts older than 60 days as separate entities, and removes summaries that have been invalidated for more than 30 days. TTLs are configurable per namespace. Pruning never touches episodes or current facts.</p>
             <p>All consolidation activity is logged to <code>loom_consolidation_log</code>. A run with failed clusters is marked <code>failed</code> with the failure count and first reason, rather than logging as clean. The Consolidation dashboard page surfaces run history, failures, KPIs, and a manual trigger. See ADR-012.</p>
           </div>
           <div class="loom-card loom-card--full">
             <h3><span class="loom-dot loom-dot--purple"></span> Telemetry sampler</h3>
-            <p>The sampler ticks every second. Host CPU/memory are sampled via the <code>sysinfo</code> crate each tick. Ollama model state and GPU/CPU compute placement come from Ollama's <code>/api/ps</code> every 5 seconds, and per-stage p50 latency and queue counters from PostgreSQL every 5 seconds — no schema changes, no new tables. Sparklines are in-process ring buffers of 60 points pushed every 5 seconds: a 5-minute window. <code>EventSource</code> cannot send <code>Authorization</code> headers, and does not need to: Caddy injects the bearer token on every <code>/dashboard/api/*</code> request, the SSE stream included (ADR-006). No Prometheus, no external monitoring stack. See ADR-010.</p>
+            <p>The sampler ticks every second. Host CPU/memory are sampled via the <code>sysinfo</code> crate each tick. When Ollama runs on another machine, a small reporter there adds its CPU, memory, and GPU load. Ollama model state and GPU/CPU compute placement come from Ollama's <code>/api/ps</code> every 5 seconds, and per-stage p50 latency and queue counters from PostgreSQL every 5 seconds — no schema changes, no new tables. Sparklines are in-process ring buffers of 60 points pushed every 5 seconds: a 5-minute window. <code>EventSource</code> cannot send <code>Authorization</code> headers, and does not need to: Caddy injects the bearer token on every <code>/dashboard/api/*</code> request, the SSE stream included (ADR-006). No Prometheus, no external monitoring stack. See ADR-010.</p>
           </div>
         </div>
       </section>
@@ -193,14 +195,14 @@ import BackToTop from '../components/BackToTop.astro';
         <p class="loom-authority">Authority: Episodes &gt; Facts &gt; Summaries &gt; Procedures</p>
         <p class="section-body">
           Summaries sit on top of facts and are derived from them, never directly from episodes. When a
-          summary is selected into a package, it replaces the facts it covers to save tokens. Those
-          facts remain in storage and in the audit trail, but the package itself carries only the
-          summary.
+          summary is selected into a package, it replaces the facts it cites to save tokens. Those
+          facts remain in storage and in the audit trail. Verbatim passages of the episodes travel in
+          the same package, so the original words usually arrive with what was derived from them.
         </p>
         <p class="section-body">
-          Nothing is hard-deleted. Supersession retires a fact, tiering archives it, consolidation
+          Loom's own housekeeping never hard-deletes. Supersession retires a fact, tiering archives it, consolidation
           compresses it, and pruning clears derived artifacts that never earned their place. Only an
-          explicit forget request removes original words: the episode becomes a tombstone, facts known
+          explicit forget request removes original words: the episode becomes a tombstone, its passages are deleted outright, facts known
           only because of it are deleted, and any value it had replaced becomes current again.
         </p>
       </section>
@@ -213,7 +215,7 @@ import BackToTop from '../components/BackToTop.astro';
           <div class="loom-stack-item">
             <span class="loom-stack-label">Engine</span>
             <strong class="loom-stack-value">Rust</strong>
-            <p>tokio, axum 0.8, sqlx 0.8. Compile-time SQL checking. ring as the rustls crypto provider. Single binary on debian:bookworm-slim. Two connection pools: online serving and offline workers. Telemetry: <code>sysinfo</code> (host resource sampling), <code>async-stream</code> + <code>tokio-stream</code> (SSE feed).</p>
+            <p>tokio, axum 0.8, sqlx 0.9. SQL is checked by integration tests against a real PostgreSQL. ring as the rustls crypto provider. Single binary on debian:bookworm-slim. Two connection pools: online serving and offline workers. Telemetry: <code>sysinfo</code> (host resource sampling), <code>async-stream</code> + <code>tokio-stream</code> (SSE feed).</p>
           </div>
           <div class="loom-stack-item">
             <span class="loom-stack-label">Dashboard</span>
@@ -228,7 +230,7 @@ import BackToTop from '../components/BackToTop.astro';
           <div class="loom-stack-item">
             <span class="loom-stack-label">LLM inference</span>
             <strong class="loom-stack-value">Ollama (native, local)</strong>
-            <p>Models chosen by bake-off on real episodes: gemma4:26b (24K context) for extraction and consolidation, gemma4:e4b-it-qat (8K) for classification, nomic-embed-text for embeddings. All three stay loaded at once on a 32&nbsp;GB Apple Silicon Mac mini. Runs on the host, not in Docker, so it can use Metal.</p>
+            <p>Models chosen by bake-off on real episodes: gemma4:26b (24K context) by default for extraction, fact checking, supersession, and consolidation, gemma4:e4b-it-qat (8K) for classification, nomic-embed-text for embeddings. qwen3.8:27b is on trial for extraction: more correct facts, about three times slower. The three defaults stay loaded at once on a 32&nbsp;GB Apple Silicon Mac mini. Runs on the host, not in Docker, so it can use Metal.</p>
           </div>
           <div class="loom-stack-item">
             <span class="loom-stack-label">Bootstrap</span>
@@ -267,7 +269,7 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-card loom-tool-card">
             <code>loom_recall</code>
-            <p>Returns an entity's current facts, or the full history with superseded facts, with subject and object names and source episodes. No classification, ranking, or compilation. For when you want to browse, not compile.</p>
+            <p>Finds an entity by name or alias and returns its current facts, or the full history with superseded facts, with subject and object names and source episodes. No classification, ranking, or compilation. For when you want to browse, not compile.</p>
           </div>
           <div class="loom-card loom-tool-card">
             <code>loom_forget</code>
@@ -283,11 +285,11 @@ import BackToTop from '../components/BackToTop.astro';
         <div class="loom-gate-row loom-gate-row--three">
           <div class="loom-gate-card">
             <h4>Extraction quality</h4>
-            <p>Model changes go through a bake-off harness on real episodes before they ship. In production, the Metrics page tracks extraction volume per model, how entities were resolved, and custom predicate growth.</p>
+            <p>Model and prompt changes are tested on real episodes, with facts labelled by hand, before they ship. In production, the Metrics page tracks extraction volume per model and how entities were resolved, and facts that fail the check are listed on their episode.</p>
             <div class="loom-threshold">
               Resolution: exact / alias / semantic / new<br />
               Conflicts flagged<br />
-              Custom predicate growth
+              Facts rejected by the check
             </div>
           </div>
           <div class="loom-gate-card">
@@ -312,11 +314,11 @@ import BackToTop from '../components/BackToTop.astro';
         <h2 class="section-title">Eleven pages, one purpose</h2>
         <p class="section-body">Full inspectability into the memory system. The dashboard is how you trust the compiler.</p>
         <div class="loom-dashboard-grid">
-          <div class="loom-dash-item"><strong>Runtime</strong> — SSE-driven live status: host gauges refresh every second, sparklines every 5 seconds. Dense btop-inspired layout: host CPU/memory bar gauges with 5-minute sparklines, Ollama model name with GPU/CPU compute badge, per-stage p50 pipeline latency (classify &rarr; retrieve &rarr; rank &rarr; compile) with latency sparkline, ingestion queue counters (active / pending / failed), recent extraction failure tail with episode ID, source, and error. Sparkline history resets on engine restart — acceptable for single-operator local infrastructure.</div>
+          <div class="loom-dash-item"><strong>Runtime</strong> — SSE-driven live status: host gauges refresh every second, sparklines every 5 seconds. Dense btop-inspired layout: host CPU/memory bar gauges with 5-minute sparklines, every loaded Ollama model with GPU/CPU compute badge, episodes in flight with their current stage, per-stage p50 pipeline latency (classify &rarr; retrieve &rarr; rank &rarr; compile) with latency sparkline, ingestion queue counters (active / pending / failed), recent extraction failure tail with episode ID, source, and error. Sparkline history resets on engine restart — acceptable for single-operator local infrastructure.</div>
           <div class="loom-dash-item"><strong>Pipeline Health</strong> — Episode counts by source and namespace, entity counts by type, pending queue depth, failed-episode count, model config.</div>
           <div class="loom-dash-item"><strong>Compilations</strong> — Paginated loom_think history with drill-down to per-candidate score breakdowns.</div>
           <div class="loom-dash-item"><strong>Entities</strong> — Search and detail view with 1–2 hop neighborhood graph, tier pills, salience bars, and Forget buttons for an episode or a single fact.</div>
-          <div class="loom-dash-item"><strong>Predicates</strong> — Custom predicate candidate queue with map-to-canonical and promote-to-pack actions. Pack browser with usage heatmap.</div>
+          <div class="loom-dash-item"><strong>Supersessions</strong> — Every fact the judge retired, beside the fact that replaced it and the source text of both. Restore it or keep it retired; a restored fact is never retired by that same fact again.</div>
           <div class="loom-dash-item"><strong>Conflicts</strong> — Entity resolution conflict queue: merge, keep separate, split, or skip. Merge folds the duplicate into the target in one transaction through the same <code>loom_merge_entities</code> function the identity migration used; unreviewed conflicts resolve as separate entities after 60 days.</div>
           <div class="loom-dash-item"><strong>Metrics</strong> — Retrieval precision over time, latency percentiles, classification confidence, extraction quality, hot-tier utilization.</div>
           <div class="loom-dash-item"><strong>Benchmarks</strong> — A/B/C condition runs, per-task precision and latency, winner card.</div>
@@ -370,7 +372,7 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-009</strong></span>
-            <span>Extraction model chosen by bake-off on real episodes, not reputation — <code>gemma4:26b</code> for extraction (passed 8 of 8 where <code>qwen2.5:14b</code> passed 3), <code>gemma4:e4b-it-qat</code> for classification, all models co-resident on a 32&nbsp;GB Apple Silicon host</span>
+            <span>Extraction model chosen by bake-off on real episodes, not reputation — <code>gemma4:26b</code> for extraction (passed 8 of 8 where <code>qwen2.5:14b</code> passed 3), <code>gemma4:e4b-it-qat</code> for classification, all co-resident on a 32&nbsp;GB Apple Silicon host. Amended: extraction reasons before it answers, which cut wrong facts from 40% to 16%; <code>qwen3.8:27b</code> is on trial</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-010</strong></span>
@@ -378,11 +380,11 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-011</strong></span>
-            <span>Bounded inputs + constrained outputs — 8K character embed cap with a half-length retry on context overflow; <code>response_format: json_schema</code> on extraction, classification, and consolidation synthesis, with a schema that covers every key the prompt shows; thinking off; 300&nbsp;s timeout and 4,096-token output cap as named failures</span>
+            <span>Bounded inputs + constrained outputs — 8K character embed cap with a half-length retry on context overflow; <code>response_format: json_schema</code> on extraction, classification, and consolidation synthesis, with a schema that covers every key the prompt shows; thinking off everywhere but extraction; timeouts and output caps as named failures</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-012</strong></span>
-            <span>Memory consolidation + active forgetting — daily synthesis of stable fact clusters into provenance-traced summaries that must cite every cluster fact and nothing outside it, one active summary per entity, with selection rotating through the backlog; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
+            <span>Memory consolidation + active forgetting — daily synthesis of stable fact clusters into provenance-traced summaries that may cite nothing outside their cluster and replace only the facts they cite, one active summary per entity, with selection rotating through the backlog; TTL-based pruning of stale procedures, conflicts, and invalidated summaries</span>
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-013</strong></span>
@@ -394,7 +396,31 @@ import BackToTop from '../components/BackToTop.astro';
           </div>
           <div class="loom-adr-row">
             <span><strong>ADR-015</strong></span>
-            <span>Entity identity is the name within a namespace — type is an attribute, so the same thing typed differently is one entity, not several; only fuzzy semantic matching stays within a type; one SQL merge function used by the migration and the dashboard</span>
+            <span>Entity identity is the name within a namespace — type is an attribute, so the same thing typed differently is one entity, not several; only fuzzy semantic matching stays within a type; one SQL merge function used by the migration and the dashboard; reads find an entity by alias too</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-017</strong></span>
+            <span>Verbatim passages in every recall: exact slices of episodes, found by vector and full-text search; in a 25-question test the answer's own words reached 21 packages, up from 8</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-019</strong></span>
+            <span>Open predicates and judged supersession: the extractor writes its own predicates, and a model decides which older facts are no longer true. Replaces a predicate registry whose supersession rule never retired a single fact</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-020</strong></span>
+            <span>Facts checked against their episode before storage: unsupported ones are dropped; about three quarters of wrong facts caught, about 1% of correct ones lost</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-021</strong></span>
+            <span>The user has the final say on supersessions: calls apply at once, and a restored fact is never retired by that same fact again</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-022</strong></span>
+            <span>Extraction is told who the user is: in chats that label the person only &ldquo;Human&rdquo; or &ldquo;User&rdquo;, their work is no longer credited to someone else</span>
+          </div>
+          <div class="loom-adr-row">
+            <span><strong>ADR-023</strong></span>
+            <span>User-approved definitions in the fact check: built, tested, and left off: they did not reduce wrong facts</span>
           </div>
         </div>
         <p class="loom-adr-note">The ADR log is where rejected alternatives live. The choices that were not made are as important as the ones that were.</p>
