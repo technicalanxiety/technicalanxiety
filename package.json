@@ -16,7 +16,7 @@
     "backlog:list": "node scripts/manage-backlog.js list",
     "backlog:check": "node scripts/manage-backlog.js check",
     "deploy:preview": "npm run build && npm run preview",
-    "deploy:check": "npm run check && npm run test && npm run build",
+    "deploy:check": "npm run check && npm run build && npm run test",
     "verify:production": "node scripts/verify-deployment.js production",
     "verify:staging": "node scripts/verify-deployment.js staging"
   },

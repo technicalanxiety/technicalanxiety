@@ -237,7 +237,7 @@ npm run build          # Production build to dist/
 npm run preview        # Serve the built site
 npm run check          # Type and content-schema check
 npm test               # Vitest suite
-npm run deploy:check   # check + test + build (run before pushing)
+npm run deploy:check   # check + build + test (run before pushing)
 npx markdownlint "src/content/**/*.md"   # Lint posts
 npm outdated           # Check for outdated packages
 ```

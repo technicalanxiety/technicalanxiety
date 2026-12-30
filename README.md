@@ -87,7 +87,7 @@ A technical blog covering Azure, cloud architecture, leadership, and navigating 
 | `npm run test:watch` | Run tests in watch mode |
 | `npm run test:ui` | Run tests with Vitest UI |
 | `npm run test:cross-browser` | Run cross-browser tests (Puppeteer) |
-| `npm run deploy:check` | Check, test, and build in sequence |
+| `npm run deploy:check` | Check, build, and test in sequence |
 | `npm run verify:production` | Verify production deployment |
 | `npm run verify:staging` | Verify staging deployment |
 
